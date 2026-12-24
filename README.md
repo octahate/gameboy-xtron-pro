@@ -40,9 +40,10 @@ Native **Game Boy (DMG)** emulator for the **Ovobot Xtron Pro** (STM32F412RE @ 8
 - **Launcher:** `UP` / `DOWN` browse · `LEFT` / `RIGHT` page jump · `A` / `B` launch · `|||` opens Settings
 - **In-Game:**
   - `D-Pad`, `A`, `B` → direct 1:1 Game Boy controls
-  - Tap **`|||`** → **`START`**
-  - Hold **`|||`** + **`B`** → **`SELECT`**
+  - **`<`** (`PB_13`) → dedicated **`SELECT`**
+  - Tap **`|||`** (`PA_4`) → **`START`**
   - Hold **`|||`** (0.6 s) → **Pause Menu** (`RESUME`, `SAVE STATE`, `LOAD STATE`, `AUTO SAVE`, `VOLUME`, `BRIGHT`, `PALETTE`, `VIEW`, `HUD`, `RESET`, `QUIT`)
+- **Battery Indicator:** Menu header shows `USB` / `BAT` / `LOW`, and the Red LED pulses gently when battery drops to low voltage (`VREFINT` monitor).
 
 ## Included Open-Source Homebrew ROMs (`roms/`)
 

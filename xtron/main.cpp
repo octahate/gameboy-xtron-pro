@@ -97,6 +97,8 @@ static uint32_t PIN_RIGHT    = PC_8;
 static uint32_t PIN_A        = PC_0;
 static uint32_t PIN_B        = PC_1;
 static uint32_t PIN_MENU     = PA_4;
+static uint32_t PIN_BACK     = PB_13; /* '<' button (CFG_PIN_BTN_MENU2 = 74) -> Game Boy SELECT */
+static uint32_t PIN_USB_PWR  = PA_9;  /* CFG_PIN_USB_POWER = 93 */
 static uint32_t PIN_LEDR     = PB_0;
 static uint32_t PIN_LEDB     = PB_1;
 static uint32_t PIN_AUDIO    = PA_8;
@@ -118,6 +120,52 @@ static int g_palette   = 0; /* 0=DMG, 1=POCKET, 2=AMBER, 3=ICE */
 static int g_view_mode = 0; /* 0=FIT, 1=CROP MID, 2=CROP TOP, 3=CROP BOT */
 static int g_auto_save = 1; /* 1=ON (default): auto-save on quit & auto-load on launch */
 static int g_hud_on    = 0; /* 0=OFF, 1=ON */
+
+/* Internal STM32F412 VREFINT (ADC1_IN17) VDD monitor + low-battery red LED pulse */
+static uint32_t g_vdd_mv      = 3300u;
+static uint8_t  g_low_batt    = 0;
+static uint8_t  g_usb_plugged = 0;
+
+static void batt_adc_init() {
+    __HAL_RCC_ADC1_CLK_ENABLE();
+    ADC->CCR |= ADC_CCR_TSVREFE;
+    ADC1->CR1 = 0;
+    ADC1->CR2 = ADC_CR2_ADON;
+    ADC1->SMPR1 = (7u << 21); /* Ch 17 (VREFINT): 480 cycles for clean reading */
+    ADC1->SQR1 = 0;           /* 1 conversion */
+    ADC1->SQR3 = 17u;         /* Channel 17 = VREFINT */
+}
+
+static void batt_poll(uint32_t now_ms) {
+    static uint32_t last_sample_ms = 0;
+    if (now_ms - last_sample_ms >= 1000u || last_sample_ms == 0) {
+        last_sample_ms = now_ms;
+        g_usb_plugged = gpio_read(PIN_USB_PWR) ? 1u : 0u;
+        uint32_t acc = 0;
+        for (int i = 0; i < 4; i++) {
+            ADC1->SR = 0;
+            ADC1->CR2 |= ADC_CR2_SWSTART;
+            uint32_t guard = 0;
+            while (!(ADC1->SR & ADC_SR_EOC) && ++guard < 50000u) {}
+            acc += (uint32_t)(ADC1->DR & 0x0FFFu);
+        }
+        uint32_t raw = acc >> 2;
+        uint16_t cal = *(const volatile uint16_t *)0x1FFF7A2Au;
+        if (cal < 1000u || cal > 2000u) cal = 1500u;
+        if (raw > 200u) {
+            g_vdd_mv = (3300u * (uint32_t)cal) / raw;
+            /* LiPo <= ~10%: 3.3V LDO drops out below ~3.22V when not on USB power */
+            g_low_batt = (!g_usb_plugged && g_vdd_mv <= 3220u) ? 1u : 0u;
+        }
+    }
+    /* Gentle 120 ms red LED blink every 2 seconds when battery is low */
+    if (g_low_batt) {
+        gpio_write(PIN_LEDR, ((now_ms % 2000u) < 120u) ? 1 : 0);
+    } else {
+        gpio_write(PIN_LEDR, 0);
+    }
+    gpio_write(PIN_LEDB, 0);
+}
 
 /* PWM Backlight (TIM4_CH4 on PB9, 1 kHz) */
 static void backlight_set_level(int lvl) {
@@ -591,6 +639,7 @@ static void fb_draw_uint(int x, int y, uint32_t v, uint16_t color565) {
 #define BTN_A     (1u << 4)
 #define BTN_B     (1u << 5)
 #define BTN_MENU  (1u << 6)
+#define BTN_BACK  (1u << 7)
 
 static uint8_t read_buttons_raw() {
     uint8_t m = 0;
@@ -601,6 +650,7 @@ static uint8_t read_buttons_raw() {
     if (gpio_read(PIN_A) == 0)     m |= BTN_A;
     if (gpio_read(PIN_B) == 0)     m |= BTN_B;
     if (gpio_read(PIN_MENU) == 0)  m |= BTN_MENU;
+    if (gpio_read(PIN_BACK) == 0)  m |= BTN_BACK;
     return m;
 }
 
@@ -932,6 +982,9 @@ static int run_settings_menu(int in_game) {
             const char *title = in_game ? "PAUSED" : "SETTINGS";
             int tlen = in_game ? 6 : 8;
             fb_draw_str((160 - tlen * 6) / 2, 4, title, 0x351Fu);
+            if (g_usb_plugged)     fb_draw_str(132, 4, "USB", 0x351Fu);
+            else if (g_low_batt)   fb_draw_str(132, 4, "LOW", 0xF800u);
+            else                   fb_draw_str(132, 4, "BAT", 0x07E0u);
             fb_fill_rect(8, 14, 144, 1, 0x2104u);
 
             static const char *VOL_V[4]  = { "OFF", "LOW", "MED", "HIGH" };
@@ -984,11 +1037,12 @@ static int run_settings_menu(int in_game) {
         }
 
         HAL_Delay(25);
+        batt_poll(HAL_GetTick());
         uint8_t cur = read_buttons_raw();
         uint8_t pressed = (uint8_t)(cur & ~prev);
         prev = cur;
 
-        if (pressed & BTN_MENU) { HAL_Delay(120); return 0; }
+        if (pressed & (BTN_MENU | BTN_BACK)) { HAL_Delay(120); return 0; }
         if ((pressed & BTN_UP) && sel > 0)           { sel--; dirty = 1; }
         if ((pressed & BTN_DOWN) && sel + 1 < count) { sel++; dirty = 1; }
 
@@ -1072,6 +1126,9 @@ static uint32_t run_rom_launcher(uint32_t initial_sel) {
             dirty = 0;
             fb_clear(0x0000u);
             fb_draw_str(10, 4, "GAME BOY", 0x9D81u);
+            if (g_usb_plugged)     fb_draw_str(86, 4, "USB", 0x351Fu);
+            else if (g_low_batt)   fb_draw_str(86, 4, "LOW", 0xF800u);
+            else                   fb_draw_str(86, 4, "BAT", 0x07E0u);
             fb_draw_uint(118, 4, g_gb_rom_count, 0x351Fu);
             fb_draw_str(136, 4, "GB", 0x8410u);
             fb_fill_rect(6, 14, 148, 1, 0x2104u);
@@ -1105,6 +1162,7 @@ static uint32_t run_rom_launcher(uint32_t initial_sel) {
         }
 
         HAL_Delay(25);
+        batt_poll(HAL_GetTick());
         uint8_t cur = read_buttons_raw();
         uint8_t pressed = (uint8_t)(cur & ~prev);
         prev = cur;
@@ -1164,6 +1222,8 @@ int main() {
     PIN_A        = (uint32_t)cf2_get(cf2, CFG_PIN_BTN_A,     PC_0)  & CFG_PIN_NAME_MSK;
     PIN_B        = (uint32_t)cf2_get(cf2, CFG_PIN_BTN_B,     PC_1)  & CFG_PIN_NAME_MSK;
     PIN_MENU     = (uint32_t)cf2_get(cf2, CFG_PIN_BTN_MENU,  PA_4)  & CFG_PIN_NAME_MSK;
+    PIN_BACK     = (uint32_t)cf2_get(cf2, 74,                PB_13) & CFG_PIN_NAME_MSK; /* CFG_PIN_BTN_MENU2 */
+    PIN_USB_PWR  = (uint32_t)cf2_get(cf2, 93,                PA_9)  & CFG_PIN_NAME_MSK; /* CFG_PIN_USB_POWER */
 
     gpio_init_out(PIN_LEDR, 0);
     gpio_init_out(PIN_LEDB, 0);
@@ -1174,8 +1234,12 @@ int main() {
     gpio_init_in_pullup(PIN_A);
     gpio_init_in_pullup(PIN_B);
     gpio_init_in_pullup(PIN_MENU);
+    gpio_init_in_pullup(PIN_BACK);
+    gpio_init_in_pullup(PIN_USB_PWR);
     gpio_init_out(PIN_FLASH_CS, 1);
 
+    batt_adc_init();
+    batt_poll(HAL_GetTick());
     audio_init();
     lcd_init();
     update_palette();
@@ -1225,39 +1289,35 @@ int main() {
             uint8_t raw = read_buttons_raw();
             uint32_t now = HAL_GetTick();
 
-            /* Smart MENU (|||) button:
-             * - MENU + B -> SELECT
-             * - MENU alone (< 600ms) -> START
-             * - MENU held alone (>= 600ms) -> Pause Menu! */
-            int gb_start = 0, gb_select = 0;
+            /* Dedicated 8-button Game Boy mapping:
+             * - '<' (PB_13) -> SELECT
+             * - '|||' (PA_4) tap -> START
+             * - '|||' held (>= 600ms) -> Pause Menu! */
+            int gb_start = 0;
+            int gb_select = (raw & BTN_BACK) ? 1 : 0;
             if (raw & BTN_MENU) {
-                if (raw & BTN_B) {
-                    gb_select = 1;
-                    menu_was_down = 0; /* Don't trigger pause when holding MENU+B */
-                } else {
-                    if (!menu_was_down) {
-                        menu_was_down = 1;
-                        menu_press_ms = now;
-                    }
-                    if (now - menu_press_ms >= 600u) {
-                        lcd_dma_wait();
-                        audio_stop();
-                        int act = run_settings_menu(1);
-                        menu_was_down = 0;
-                        if (act == 1) {
-                            gb_core_reset();
-                        } else if (act == 2) {
-                            if (g_auto_save) {
-                                show_toast("AUTO SAVING...", 0xFFE0u);
-                                do_save_state(g_cur_rom_id);
-                            }
-                            break;
-                        }
-                        next_frame_ms = HAL_GetTick();
-                        continue;
-                    }
-                    gb_start = 1;
+                if (!menu_was_down) {
+                    menu_was_down = 1;
+                    menu_press_ms = now;
                 }
+                if (now - menu_press_ms >= 600u) {
+                    lcd_dma_wait();
+                    audio_stop();
+                    int act = run_settings_menu(1);
+                    menu_was_down = 0;
+                    if (act == 1) {
+                        gb_core_reset();
+                    } else if (act == 2) {
+                        if (g_auto_save) {
+                            show_toast("AUTO SAVING...", 0xFFE0u);
+                            do_save_state(g_cur_rom_id);
+                        }
+                        break;
+                    }
+                    next_frame_ms = HAL_GetTick();
+                    continue;
+                }
+                gb_start = 1;
             } else {
                 menu_was_down = 0;
             }
@@ -1265,18 +1325,19 @@ int main() {
             /* Peanut-GB joypad: active-low bits (0=pressed, 1=released)
              * bit0=A, bit1=B, bit2=SELECT, bit3=START, bit4=RIGHT, bit5=LEFT, bit6=UP, bit7=DOWN */
             uint8_t jp = 0xFFu;
-            if (raw & BTN_A)                jp &= (uint8_t)~(1u << 0);
-            if ((raw & BTN_B) && !gb_select)jp &= (uint8_t)~(1u << 1);
-            if (gb_select)                  jp &= (uint8_t)~(1u << 2);
-            if (gb_start)                   jp &= (uint8_t)~(1u << 3);
-            if (raw & BTN_RIGHT)            jp &= (uint8_t)~(1u << 4);
-            if (raw & BTN_LEFT)             jp &= (uint8_t)~(1u << 5);
-            if (raw & BTN_UP)               jp &= (uint8_t)~(1u << 6);
-            if (raw & BTN_DOWN)             jp &= (uint8_t)~(1u << 7);
+            if (raw & BTN_A)     jp &= (uint8_t)~(1u << 0);
+            if (raw & BTN_B)     jp &= (uint8_t)~(1u << 1);
+            if (gb_select)       jp &= (uint8_t)~(1u << 2);
+            if (gb_start)        jp &= (uint8_t)~(1u << 3);
+            if (raw & BTN_RIGHT) jp &= (uint8_t)~(1u << 4);
+            if (raw & BTN_LEFT)  jp &= (uint8_t)~(1u << 5);
+            if (raw & BTN_UP)    jp &= (uint8_t)~(1u << 6);
+            if (raw & BTN_DOWN)  jp &= (uint8_t)~(1u << 7);
             gb_core_set_joypad(jp);
 
             gb_core_run_frame();
             audio_set_tone(gb_core_get_tone_hz());
+            batt_poll(now);
 
             gb_expand_back_to_fb();
             if (g_hud_on) {
