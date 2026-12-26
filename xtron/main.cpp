@@ -1043,8 +1043,8 @@ static int run_settings_menu(int in_game) {
         prev = cur;
 
         if (pressed & (BTN_MENU | BTN_BACK)) { HAL_Delay(120); return 0; }
-        if ((pressed & BTN_UP) && sel > 0)           { sel--; dirty = 1; }
-        if ((pressed & BTN_DOWN) && sel + 1 < count) { sel++; dirty = 1; }
+        if (pressed & BTN_UP)   { sel = (sel > 0) ? (sel - 1u) : (count - 1u); dirty = 1; }
+        if (pressed & BTN_DOWN) { sel = (sel + 1u < count) ? (sel + 1u) : 0u; dirty = 1; }
 
         int step = 0;
         if (pressed & BTN_RIGHT) step = 1;
@@ -1176,8 +1176,8 @@ static uint32_t run_rom_launcher(uint32_t initial_sel) {
         }
         if (g_gb_rom_count == 0) continue;
 
-        if ((pressed & BTN_UP) && sel > 0) { sel--; dirty = 1; }
-        if ((pressed & BTN_DOWN) && sel + 1u < g_gb_rom_count) { sel++; dirty = 1; }
+        if (pressed & BTN_UP)   { sel = (sel > 0) ? (sel - 1u) : (g_gb_rom_count - 1u); dirty = 1; }
+        if (pressed & BTN_DOWN) { sel = (sel + 1u < g_gb_rom_count) ? (sel + 1u) : 0u; dirty = 1; }
         if (pressed & BTN_LEFT)  { sel = (sel >= 7u) ? (sel - 7u) : 0u; dirty = 1; }
         if (pressed & BTN_RIGHT) { sel = (sel + 7u < g_gb_rom_count) ? (sel + 7u) : (g_gb_rom_count - 1u); dirty = 1; }
         if (pressed & (BTN_A | BTN_B)) {
