@@ -116,12 +116,13 @@ uint32_t gb_core_get_tone_hz(void) {
     return hz;
 }
 
-/* 128 KB SRAM ROM bank cache: slot 0 = permanent Bank 0, slots 1..7 = 7x16KB bank cache */
-#define GB_CACHE_SLOTS 7u
+/* 64 KB SRAM ROM bank cache: slot 0 = permanent Bank 0, slots 1..3 = 3x16KB bank cache */
+#define GB_CACHE_SLOTS 3u
 
 static uint32_t     g_rom_size = 0;
 static GbReadRomCb  g_read_cb  = NULL;
 static GbDrawLineCb g_draw_cb  = NULL;
+static GbSerialTxCb g_serial_cb = NULL;
 
 static uint8_t     *g_bank0 = NULL;
 static uint8_t     *g_cache_base = NULL;
@@ -180,6 +181,7 @@ static inline int gb_line_visible(uint8_t ly) {
 
 #define ENABLE_SOUND 1
 #define ENABLE_LCD 1
+#define ENABLE_CGB 1
 #define PEANUT_GB_12_COLOUR 0
 #define PEANUT_GB_HIGH_LCD_ACCURACY 0
 #define PEANUT_GB_USE_INTRINSICS 1
@@ -214,6 +216,16 @@ static void gb_lcd_line_cb(struct gb_s *gb, const uint8_t *pixels, const uint_fa
     if (g_draw_cb) g_draw_cb(pixels, (uint8_t)line);
 }
 
+static void gb_serial_tx_cb(struct gb_s *gb, const uint8_t byte) {
+    (void)gb;
+    if (g_serial_cb) g_serial_cb(byte);
+}
+
+static enum gb_serial_rx_ret_e gb_serial_rx_cb(struct gb_s *gb, uint8_t *byte) {
+    (void)gb; (void)byte;
+    return GB_SERIAL_RX_NO_CONNECTION;
+}
+
 int gb_core_init(uint32_t rom_size, GbReadRomCb read_cb, GbDrawLineCb draw_cb, uint8_t *bank_cache_128k) {
     g_rom_size = rom_size;
     g_read_cb = read_cb;
@@ -237,7 +249,39 @@ int gb_core_init(uint32_t rom_size, GbReadRomCb read_cb, GbDrawLineCb draw_cb, u
     enum gb_init_error_e ret = gb_init(&g_gb, gb_rom_read_cb, gb_cart_ram_read_cb, gb_cart_ram_write_cb, gb_error_cb, NULL);
     if (ret != GB_INIT_NO_ERROR) return (int)ret;
     gb_init_lcd(&g_gb, gb_lcd_line_cb);
+    gb_init_serial(&g_gb, gb_serial_tx_cb, gb_serial_rx_cb);
     return 0;
+}
+
+int gb_core_is_cgb(void) {
+    return g_gb.cgb_mode ? 1 : 0;
+}
+
+void gb_core_get_cgb_palettes(uint16_t out_be[64], uint16_t xor16) {
+    for (int i = 0; i < 32; i++) {
+        uint16_t c = (uint16_t)g_gb.bg_pal_mem[i * 2] | ((uint16_t)g_gb.bg_pal_mem[i * 2 + 1] << 8);
+        uint16_t r = c & 0x1Fu;
+        uint16_t g = (c >> 5) & 0x1Fu;
+        uint16_t b = (c >> 10) & 0x1Fu;
+        uint16_t rgb565 = (uint16_t)((r << 11) | (g << 6) | ((g >> 4) << 5) | b) ^ xor16;
+        out_be[i] = (uint16_t)((rgb565 >> 8) | (rgb565 << 8));
+    }
+    for (int i = 0; i < 32; i++) {
+        uint16_t c = (uint16_t)g_gb.ob_pal_mem[i * 2] | ((uint16_t)g_gb.ob_pal_mem[i * 2 + 1] << 8);
+        uint16_t r = c & 0x1Fu;
+        uint16_t g = (c >> 5) & 0x1Fu;
+        uint16_t b = (c >> 10) & 0x1Fu;
+        uint16_t rgb565 = (uint16_t)((r << 11) | (g << 6) | ((g >> 4) << 5) | b) ^ xor16;
+        out_be[32 + i] = (uint16_t)((rgb565 >> 8) | (rgb565 << 8));
+    }
+}
+
+void gb_core_set_serial_cb(GbSerialTxCb cb) {
+    g_serial_cb = cb;
+}
+
+const uint8_t *gb_core_get_cart_ram(void) {
+    return g_cart_ram;
 }
 
 void gb_core_reset(void) {
@@ -277,40 +321,52 @@ uint32_t gb_core_state_size(void) {
     return (uint32_t)(sizeof(GbStateBlobHdr) + sizeof(struct gb_s) + sizeof(g_cart_ram));
 }
 
-uint32_t gb_core_save_state(uint8_t *dst, uint32_t max_len) {
-    uint32_t need = gb_core_state_size();
-    if (!dst || max_len < need) return 0u;
-
-    GbStateBlobHdr hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic       = 0x53544247u;
-    hdr.gb_size     = (uint32_t)sizeof(struct gb_s);
-    memcpy(hdr.apu_regs, g_apu_regs, sizeof(g_apu_regs));
-    hdr.ch1_on      = g_ch1_on;      hdr.ch2_on      = g_ch2_on;
-    hdr.ch1_vol     = g_ch1_vol;     hdr.ch2_vol     = g_ch2_vol;
-    hdr.ch1_len     = g_ch1_len;     hdr.ch2_len     = g_ch2_len;
-    hdr.ch1_len_en  = g_ch1_len_en;  hdr.ch2_len_en  = g_ch2_len_en;
-    hdr.ch1_freq    = g_ch1_freq;    hdr.ch2_freq    = g_ch2_freq;
-    hdr.ch1_env_cnt = g_ch1_env_cnt; hdr.ch2_env_cnt = g_ch2_env_cnt;
-    hdr.ch1_env_dir = g_ch1_env_dir; hdr.ch2_env_dir = g_ch2_env_dir;
-    hdr.ch1_env_per = g_ch1_env_per; hdr.ch2_env_per = g_ch2_env_per;
-
-    uint32_t off = 0u;
-    memcpy(dst + off, &hdr, sizeof(hdr));         off += (uint32_t)sizeof(hdr);
-    memcpy(dst + off, &g_gb, sizeof(g_gb));       off += (uint32_t)sizeof(g_gb);
-    memcpy(dst + off, g_cart_ram, sizeof(g_cart_ram)); off += (uint32_t)sizeof(g_cart_ram);
-    return off;
+static void gb_build_state_hdr(GbStateBlobHdr *hdr) {
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->magic       = 0x53544247u;
+    hdr->gb_size     = (uint32_t)sizeof(struct gb_s);
+    memcpy(hdr->apu_regs, g_apu_regs, sizeof(g_apu_regs));
+    hdr->ch1_on      = g_ch1_on;      hdr->ch2_on      = g_ch2_on;
+    hdr->ch1_vol     = g_ch1_vol;     hdr->ch2_vol     = g_ch2_vol;
+    hdr->ch1_len     = g_ch1_len;     hdr->ch2_len     = g_ch2_len;
+    hdr->ch1_len_en  = g_ch1_len_en;  hdr->ch2_len_en  = g_ch2_len_en;
+    hdr->ch1_freq    = g_ch1_freq;    hdr->ch2_freq    = g_ch2_freq;
+    hdr->ch1_env_cnt = g_ch1_env_cnt; hdr->ch2_env_cnt = g_ch2_env_cnt;
+    hdr->ch1_env_dir = g_ch1_env_dir; hdr->ch2_env_dir = g_ch2_env_dir;
+    hdr->ch1_env_per = g_ch1_env_per; hdr->ch2_env_per = g_ch2_env_per;
 }
 
-int gb_core_load_state(const uint8_t *src, uint32_t len) {
-    uint32_t need = gb_core_state_size();
-    if (!src || len < need) return -1;
+/* Stream-copy a slice [offset .. offset+len) of the serialized state blob (zero extra RAM!) */
+uint32_t gb_core_save_state_slice(uint32_t offset, uint8_t *dst, uint32_t len) {
+    uint32_t total = gb_core_state_size();
+    if (!dst || offset >= total) return 0u;
+    if (offset + len > total) len = total - offset;
 
     GbStateBlobHdr hdr;
-    memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != 0x53544247u || hdr.gb_size != (uint32_t)sizeof(struct gb_s)) return -2;
+    gb_build_state_hdr(&hdr);
+    const uint8_t *segs[3] = { (const uint8_t *)&hdr, (const uint8_t *)&g_gb, g_cart_ram };
+    uint32_t lens[3]       = { (uint32_t)sizeof(hdr), (uint32_t)sizeof(g_gb), (uint32_t)sizeof(g_cart_ram) };
 
-    /* Preserve live callback pointers so save states stay 100% valid across firmware rebuilds */
+    uint32_t done = 0u, pos = 0u;
+    for (int s = 0; s < 3 && done < len; s++) {
+        uint32_t seg_end = pos + lens[s];
+        if (offset + done < seg_end) {
+            uint32_t seg_off = (offset + done) - pos;
+            uint32_t take = lens[s] - seg_off;
+            if (take > len - done) take = len - done;
+            memcpy(dst + done, segs[s] + seg_off, take);
+            done += take;
+        }
+        pos = seg_end;
+    }
+    return done;
+}
+
+/* Stream-restore a slice [offset .. offset+len) while preserving live callback pointers */
+int gb_core_load_state_slice(uint32_t offset, const uint8_t *src, uint32_t len) {
+    uint32_t total = gb_core_state_size();
+    if (!src || offset + len > total) return -1;
+
     uint8_t (*p_rom_read)(struct gb_s*, const uint_fast32_t) = g_gb.gb_rom_read;
     uint8_t (*p_ram_read)(struct gb_s*, const uint_fast32_t) = g_gb.gb_cart_ram_read;
     void    (*p_ram_write)(struct gb_s*, const uint_fast32_t, const uint8_t) = g_gb.gb_cart_ram_write;
@@ -321,9 +377,30 @@ int gb_core_load_state(const uint8_t *src, uint32_t len) {
     void    (*p_draw)(struct gb_s*, const uint8_t*, const uint_fast8_t) = g_gb.display.lcd_draw_line;
     void    *p_priv = g_gb.direct.priv;
 
-    uint32_t off = (uint32_t)sizeof(hdr);
-    memcpy(&g_gb, src + off, sizeof(g_gb));       off += (uint32_t)sizeof(g_gb);
-    memcpy(g_cart_ram, src + off, sizeof(g_cart_ram));
+    GbStateBlobHdr hdr;
+    gb_build_state_hdr(&hdr);
+    if (offset == 0u) {
+        if (len < sizeof(hdr)) return -2;
+        GbStateBlobHdr chk;
+        memcpy(&chk, src, sizeof(chk));
+        if (chk.magic != 0x53544247u || chk.gb_size != (uint32_t)sizeof(struct gb_s)) return -2;
+    }
+
+    uint8_t *segs[3] = { (uint8_t *)&hdr, (uint8_t *)&g_gb, g_cart_ram };
+    uint32_t lens[3] = { (uint32_t)sizeof(hdr), (uint32_t)sizeof(g_gb), (uint32_t)sizeof(g_cart_ram) };
+
+    uint32_t done = 0u, pos = 0u;
+    for (int s = 0; s < 3 && done < len; s++) {
+        uint32_t seg_end = pos + lens[s];
+        if (offset + done < seg_end) {
+            uint32_t seg_off = (offset + done) - pos;
+            uint32_t take = lens[s] - seg_off;
+            if (take > len - done) take = len - done;
+            memcpy(segs[s] + seg_off, src + done, take);
+            done += take;
+        }
+        pos = seg_end;
+    }
 
     g_gb.gb_rom_read           = p_rom_read;
     g_gb.gb_cart_ram_read      = p_ram_read;
@@ -336,14 +413,16 @@ int gb_core_load_state(const uint8_t *src, uint32_t len) {
     g_gb.direct.priv           = p_priv;
     g_gb.direct.joypad         = 0xFFu;
 
-    memcpy(g_apu_regs, hdr.apu_regs, sizeof(g_apu_regs));
-    g_ch1_on      = hdr.ch1_on;      g_ch2_on      = hdr.ch2_on;
-    g_ch1_vol     = hdr.ch1_vol;     g_ch2_vol     = hdr.ch2_vol;
-    g_ch1_len     = hdr.ch1_len;     g_ch2_len     = hdr.ch2_len;
-    g_ch1_len_en  = hdr.ch1_len_en;  g_ch2_len_en  = hdr.ch2_len_en;
-    g_ch1_freq    = hdr.ch1_freq;    g_ch2_freq    = hdr.ch2_freq;
-    g_ch1_env_cnt = hdr.ch1_env_cnt; g_ch2_env_cnt = hdr.ch2_env_cnt;
-    g_ch1_env_dir = hdr.ch1_env_dir; g_ch2_env_dir = hdr.ch2_env_dir;
-    g_ch1_env_per = hdr.ch1_env_per; g_ch2_env_per = hdr.ch2_env_per;
+    if (offset == 0u) {
+        memcpy(g_apu_regs, hdr.apu_regs, sizeof(g_apu_regs));
+        g_ch1_on      = hdr.ch1_on;      g_ch2_on      = hdr.ch2_on;
+        g_ch1_vol     = hdr.ch1_vol;     g_ch2_vol     = hdr.ch2_vol;
+        g_ch1_len     = hdr.ch1_len;     g_ch2_len     = hdr.ch2_len;
+        g_ch1_len_en  = hdr.ch1_len_en;  g_ch2_len_en  = hdr.ch2_len_en;
+        g_ch1_freq    = hdr.ch1_freq;    g_ch2_freq    = hdr.ch2_freq;
+        g_ch1_env_cnt = hdr.ch1_env_cnt; g_ch2_env_cnt = hdr.ch2_env_cnt;
+        g_ch1_env_dir = hdr.ch1_env_dir; g_ch2_env_dir = hdr.ch2_env_dir;
+        g_ch1_env_per = hdr.ch1_env_per; g_ch2_env_per = hdr.ch2_env_per;
+    }
     return 0;
 }

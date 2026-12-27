@@ -1,11 +1,13 @@
-# Game Boy (DMG) Emulator for Ovobot Xtron Pro
+# Game Boy & Game Boy Color (GB / GBC) Emulator for Ovobot Xtron Pro
 
-Native **Game Boy (DMG)** emulator for the **Ovobot Xtron Pro** (STM32F412RE @ 84 MHz, 256 KB SRAM, 16 MB external W25Q128 SPI flash) running at **~55–60 FPS** with persistent per-ROM save states, auto-save/resume, async DMA2 LCD blitting, 4 classic palettes, PWM audio, and a safe non-destructive USB ROM uploader.
+Native **Game Boy (DMG) & Game Boy Color (CGB)** emulator for the **Ovobot Xtron Pro** (STM32F412RE @ 84 MHz, 256 KB SRAM, 16 MB external W25Q128 SPI flash) with full 56-color CGB PPU, double-speed mode, GDMA/HDMA, 32 KB WRAM / 16 KB VRAM banking, persistent per-ROM save states, auto-save/resume, async DMA2 LCD blitting, dedicated 8-button controls, PWM audio, and a safe non-destructive USB ROM uploader.
 
 ## Highlights
 
-- **Full-Speed Peanut-GB Core (`runtime/gb_core.c`, `runtime/peanut_gb.h`):**
-  - Optimized for STM32F4 Cortex-M4: inlined `__gb_step_cpu`, inlined ROM0/ROMN/WRAM/HRAM fast paths, off-screen scanline PPU skip, MBC1/2/3/5 support, 32 KB Cart RAM, and a **128 KB SRAM ROM bank cache** (Bank 0 permanently pinned + 7×16 KB cached banks).
+- **Full-Speed Peanut-GB + CGB Core (`runtime/gb_core.c`, `runtime/peanut_gb.h`):**
+  - **Game Boy Color (CGB) support:** Automatic CGB detection (`0x0143`), 32 KB banked WRAM (`SVBK`), 16 KB banked VRAM (`VBK`), 8 BG + 8 OBJ RGB555 color palettes (`BGPI`/`BGPD`/`OBPI`/`OBPD`), CGB tile attributes (VRAM bank, X/Y flip, BG priority), GDMA & HBlank HDMA (`HDMA1..5`), and double-speed CPU switching (`KEY1` + `STOP`).
+  - **Blargg Test Suite Verified:** Passes `cpu_instrs.gb` (all 11 suites `01..11`) and `instr_timing.gb` (`tests/run_blargg.c`).
+  - Optimized for STM32F4 Cortex-M4: inlined `__gb_step_cpu`, inlined ROM0/ROMN/WRAM/HRAM fast paths, off-screen scanline PPU skip, MBC1/2/3/5 support, 32 KB Cart RAM, and a **64 KB SRAM ROM bank cache**.
 - **Parallel 5 KB Backbuffer + Async DMA2 LCD (`160×128`):**
   - Exact **1:1 horizontal fit** (`160 = 160`) with 4 crisp vertical modes: `FIT` (exact 9:8, zero blur), `MID`, `TOP`, and `BOT` (1:1 pixel-perfect crop).
   - 4 palettes: `DMG` (classic green), `POCKET` (grayscale), `AMBER`, and `ICE`.

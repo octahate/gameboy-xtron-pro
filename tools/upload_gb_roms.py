@@ -144,10 +144,15 @@ def main() -> None:
     if args.roms:
         rom_paths = [Path(r) for r in args.roms]
     else:
-        rom_paths = sorted(Path("roms").glob("*.gb")) + sorted(Path("roms").glob("*.GB"))
+        rom_paths = sorted(
+            list(Path("roms").glob("*.gb"))
+            + list(Path("roms").glob("*.GB"))
+            + list(Path("roms").glob("*.gbc"))
+            + list(Path("roms").glob("*.GBC"))
+        )
 
     if not rom_paths:
-        raise SystemExit("No .gb ROM files found! Drop .gb files into roms/ or pass them on the command line.")
+        raise SystemExit("No .gb/.gbc ROM files found! Drop .gb or .gbc files into roms/ or pass them on the command line.")
 
     print(f"Packing {len(rom_paths)} Game Boy ROM(s):")
     for p in rom_paths:

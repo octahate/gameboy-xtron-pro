@@ -118,9 +118,18 @@
 #define CONTROL_INTR	0x10
 #define ANY_INTR	0x1F
 
-/* Memory section sizes for DMG */
-#define WRAM_SIZE	0x2000
-#define VRAM_SIZE	0x2000
+#ifndef ENABLE_CGB
+# define ENABLE_CGB 0
+#endif
+
+/* Memory section sizes */
+#if ENABLE_CGB
+# define WRAM_SIZE	0x8000
+# define VRAM_SIZE	0x4000
+#else
+# define WRAM_SIZE	0x2000
+# define VRAM_SIZE	0x2000
+#endif
 #define HRAM_IO_SIZE	0x0100
 #define OAM_SIZE	0x00A0
 
@@ -663,6 +672,21 @@ struct gb_s
 	uint8_t vram[VRAM_SIZE];
 	uint8_t oam[OAM_SIZE];
 	uint8_t hram_io[HRAM_IO_SIZE];
+#if ENABLE_CGB
+	uint8_t  cgb_mode;
+	uint8_t  vram_bank;
+	uint8_t  wram_bank;
+	uint8_t  cgb_double_speed;
+	uint8_t  cgb_speed_switch;
+	uint8_t  bgpi;
+	uint8_t  obpi;
+	uint8_t  bg_pal_mem[64];
+	uint8_t  ob_pal_mem[64];
+	uint16_t hdma_src;
+	uint16_t hdma_dst;
+	uint8_t  hdma_len;
+	uint8_t  hdma_active;
+#endif
 
 	struct
 	{
@@ -792,8 +816,15 @@ static inline uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 			: (uint32_t)gb->selected_rom_bank;
 		return gb_fast_romN(bank, (uint16_t)(addr & 0x3FFFu));
 	}
+#if ENABLE_CGB
+	if ((addr & 0xF000u) == 0xC000u)
+		return gb->wram[addr & 0x0FFFu];
+	if ((addr & 0xF000u) == 0xD000u)
+		return gb->wram[((uint32_t)gb->wram_bank << 12) | (addr & 0x0FFFu)];
+#else
 	if ((addr & 0xE000u) == 0xC000u)
 		return gb->wram[addr & 0x1FFFu];
+#endif
 	if (addr >= 0xFF80u)
 		return gb->hram_io[addr - 0xFF00u];
 	return __gb_read_slow(gb, addr);
@@ -831,7 +862,11 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 
 	case 0x8:
 	case 0x9:
+#if ENABLE_CGB
+		return gb->vram[((uint32_t)gb->vram_bank << 13) | (addr & 0x1FFFu)];
+#else
 		return gb->vram[addr - VRAM_ADDR];
+#endif
 
 	case 0xA:
 	case 0xB:
@@ -860,15 +895,26 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 		return 0xFF;
 
 	case 0xC:
+		return gb->wram[addr & 0x0FFFu];
 	case 0xD:
+#if ENABLE_CGB
+		return gb->wram[((uint32_t)gb->wram_bank << 12) | (addr & 0x0FFFu)];
+#else
 		return gb->wram[addr - WRAM_0_ADDR];
+#endif
 
 	case 0xE:
-		return gb->wram[addr - ECHO_ADDR];
+		return gb->wram[addr & 0x0FFFu];
 
 	case 0xF:
 		if(addr < OAM_ADDR)
+		{
+#if ENABLE_CGB
+			return gb->wram[((uint32_t)gb->wram_bank << 12) | (addr & 0x0FFFu)];
+#else
 			return gb->wram[addr - ECHO_ADDR];
+#endif
+		}
 
 		if(addr < UNUSED_ADDR)
 			return gb->oam[addr - OAM_ADDR];
@@ -897,6 +943,23 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 #endif
 		}
 
+#if ENABLE_CGB
+		if (gb->cgb_mode && addr >= 0xFF4Du && addr <= 0xFF70u)
+		{
+			switch (addr) {
+			case 0xFF4Du: return (uint8_t)((gb->cgb_double_speed << 7) | 0x7Eu | gb->cgb_speed_switch);
+			case 0xFF4Fu: return (uint8_t)(0xFEu | gb->vram_bank);
+			case 0xFF55u: return gb->hdma_active ? (gb->hdma_len & 0x7Fu) : 0xFFu;
+			case 0xFF68u: return (uint8_t)(0x40u | gb->bgpi);
+			case 0xFF69u: return gb->bg_pal_mem[gb->bgpi & 0x3Fu];
+			case 0xFF6Au: return (uint8_t)(0x40u | gb->obpi);
+			case 0xFF6Bu: return gb->ob_pal_mem[gb->obpi & 0x3Fu];
+			case 0xFF70u: return (uint8_t)(0xF8u | gb->wram_bank);
+			default: break;
+			}
+		}
+#endif
+
 		/* HRAM */
 		if(addr >= IO_ADDR)
 			return gb->hram_io[addr - IO_ADDR];
@@ -915,10 +978,21 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 static void __gb_write_slow(struct gb_s *gb, uint_fast16_t addr, uint8_t val);
 static inline void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 {
+#if ENABLE_CGB
+	if (__builtin_expect((addr & 0xF000u) == 0xC000u, 1)) {
+		gb->wram[addr & 0x0FFFu] = val;
+		return;
+	}
+	if ((addr & 0xF000u) == 0xD000u) {
+		gb->wram[((uint32_t)gb->wram_bank << 12) | (addr & 0x0FFFu)] = val;
+		return;
+	}
+#else
 	if (__builtin_expect((addr & 0xE000u) == 0xC000u, 1)) {
 		gb->wram[addr & 0x1FFFu] = val;
 		return;
 	}
+#endif
 	if (addr >= 0xFF80u && addr != 0xFFFFu) {
 		gb->hram_io[addr - 0xFF00u] = val;
 		return;
@@ -1030,7 +1104,11 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 
 	case 0x8:
 	case 0x9:
+#if ENABLE_CGB
+		gb->vram[((uint32_t)gb->vram_bank << 13) | (addr & 0x1FFFu)] = val;
+#else
 		gb->vram[addr - VRAM_ADDR] = val;
+#endif
 		return;
 
 	case 0xA:
@@ -1074,21 +1152,29 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 		return;
 
 	case 0xC:
-		gb->wram[addr - WRAM_0_ADDR] = val;
+		gb->wram[addr & 0x0FFFu] = val;
 		return;
 
 	case 0xD:
+#if ENABLE_CGB
+		gb->wram[((uint32_t)gb->wram_bank << 12) | (addr & 0x0FFFu)] = val;
+#else
 		gb->wram[addr - WRAM_1_ADDR + WRAM_BANK_SIZE] = val;
+#endif
 		return;
 
 	case 0xE:
-		gb->wram[addr - ECHO_ADDR] = val;
+		gb->wram[addr & 0x0FFFu] = val;
 		return;
 
 	case 0xF:
 		if(addr < OAM_ADDR)
 		{
+#if ENABLE_CGB
+			gb->wram[((uint32_t)gb->wram_bank << 12) | (addr & 0x0FFFu)] = val;
+#else
 			gb->wram[addr - ECHO_ADDR] = val;
+#endif
 			return;
 		}
 
@@ -1279,6 +1365,81 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 		case 0x50:
 			gb->hram_io[IO_BOOT] = 0x01;
 			return;
+
+#if ENABLE_CGB
+		case 0x4D: /* KEY1: CGB speed switch */
+			if (gb->cgb_mode) gb->cgb_speed_switch = val & 1u;
+			return;
+
+		case 0x4F: /* VBK: VRAM bank select */
+			if (gb->cgb_mode) gb->vram_bank = val & 1u;
+			return;
+
+		case 0x51: /* HDMA1: source high */
+			if (gb->cgb_mode) gb->hdma_src = (uint16_t)((gb->hdma_src & 0x00FFu) | ((uint16_t)val << 8));
+			return;
+
+		case 0x52: /* HDMA2: source low (lower 4 bits ignored) */
+			if (gb->cgb_mode) gb->hdma_src = (uint16_t)((gb->hdma_src & 0xFF00u) | (val & 0xF0u));
+			return;
+
+		case 0x53: /* HDMA3: dest high (VRAM 0x8000..0x9FFF) */
+			if (gb->cgb_mode) gb->hdma_dst = (uint16_t)(0x8000u | (gb->hdma_dst & 0x00FFu) | ((uint16_t)(val & 0x1Fu) << 8));
+			return;
+
+		case 0x54: /* HDMA4: dest low (lower 4 bits ignored) */
+			if (gb->cgb_mode) gb->hdma_dst = (uint16_t)(0x8000u | (gb->hdma_dst & 0x1F00u) | (val & 0xF0u));
+			return;
+
+		case 0x55: /* HDMA5: start GDMA / HBlank HDMA or cancel active HDMA */
+			if (gb->cgb_mode) {
+				if (gb->hdma_active && !(val & 0x80u)) {
+					gb->hdma_active = 0;
+				} else if (!(val & 0x80u)) {
+					uint32_t bytes = ((uint32_t)(val & 0x7Fu) + 1u) << 4;
+					uint32_t vbase = (uint32_t)gb->vram_bank << 13;
+					for (uint32_t i = 0; i < bytes; i++) {
+						uint8_t b = __gb_read(gb, gb->hdma_src++);
+						gb->vram[vbase | (gb->hdma_dst & 0x1FFFu)] = b;
+						gb->hdma_dst++;
+					}
+					gb->hdma_len = 0xFFu;
+					gb->hdma_active = 0;
+				} else {
+					gb->hdma_len = val & 0x7Fu;
+					gb->hdma_active = 1;
+				}
+			}
+			return;
+
+		case 0x68: /* BGPI */
+			if (gb->cgb_mode) gb->bgpi = val & 0xBFu;
+			return;
+
+		case 0x69: /* BGPD */
+			if (gb->cgb_mode) {
+				uint8_t idx = gb->bgpi & 0x3Fu;
+				gb->bg_pal_mem[idx] = val;
+				if (gb->bgpi & 0x80u) gb->bgpi = (uint8_t)(0x80u | ((idx + 1u) & 0x3Fu));
+			}
+			return;
+
+		case 0x6A: /* OBPI */
+			if (gb->cgb_mode) gb->obpi = val & 0xBFu;
+			return;
+
+		case 0x6B: /* OBPD */
+			if (gb->cgb_mode) {
+				uint8_t idx = gb->obpi & 0x3Fu;
+				gb->ob_pal_mem[idx] = val;
+				if (gb->obpi & 0x80u) gb->obpi = (uint8_t)(0x80u | ((idx + 1u) & 0x3Fu));
+			}
+			return;
+
+		case 0x70: /* SVBK: WRAM bank select (1..7, 0 -> 1) */
+			if (gb->cgb_mode) gb->wram_bank = (val & 7u) ? (val & 7u) : 1u;
+			return;
+#endif
 
 		/* Interrupt Enable Register */
 		case 0xFF:
@@ -1534,6 +1695,143 @@ void __gb_draw_line(struct gb_s *gb)
 				&& gb->hram_io[IO_LY] >= gb->display.WY
 				&& gb->hram_io[IO_WX] <= 166)
 			gb->display.window_clear++;
+		return;
+	}
+#endif
+
+#if ENABLE_CGB
+	if (gb->cgb_mode)
+	{
+		uint8_t bg_info[LCD_WIDTH]; /* bits 0..1 = raw color 0..3, bit 7 = BG priority */
+		memset(bg_info, 0, sizeof(bg_info));
+		memset(pixels, 0, LCD_WIDTH);
+
+		/* CGB Background (always rendered in CGB; LCDC bit 0 controls master BG/OBJ priority) */
+		{
+			uint8_t bg_y = (uint8_t)(gb->hram_io[IO_LY] + gb->hram_io[IO_SCY]);
+			uint16_t bg_map = ((gb->hram_io[IO_LCDC] & LCDC_BG_MAP) ? VRAM_BMAP_2 : VRAM_BMAP_1)
+			                + ((uint16_t)(bg_y >> 3) << 5);
+			uint8_t scx = gb->hram_io[IO_SCX];
+			uint8_t tile_sel = (gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT) ? 1u : 0u;
+			uint8_t cur_tile_col = 0xFFu;
+			uint8_t t1 = 0, t2 = 0, pal_off = 0, xflip = 0, prio = 0;
+
+			for (uint8_t disp_x = 0; disp_x < LCD_WIDTH; disp_x++) {
+				uint8_t bg_x = (uint8_t)(disp_x + scx);
+				uint8_t tcol = bg_x >> 3;
+				if (tcol != cur_tile_col) {
+					cur_tile_col = tcol;
+					uint16_t map_addr = (uint16_t)(bg_map + tcol);
+					uint8_t idx  = gb->vram[map_addr];
+					uint8_t attr = gb->vram[0x2000u + map_addr];
+					pal_off = (uint8_t)((attr & 7u) << 2);
+					uint32_t vbank = (attr & 8u) ? 0x2000u : 0u;
+					xflip = (attr >> 5) & 1u;
+					uint8_t py = (attr & 0x40u) ? (7u - (bg_y & 7u)) : (bg_y & 7u);
+					prio = (attr & 0x80u);
+					uint16_t tile = tile_sel
+						? (uint16_t)(VRAM_TILES_1 + ((uint16_t)idx << 4))
+						: (uint16_t)(VRAM_TILES_2 + ((uint16_t)((idx + 0x80u) & 0xFFu) << 4));
+					tile += (uint16_t)(py << 1);
+					t1 = gb->vram[vbank + tile];
+					t2 = gb->vram[vbank + tile + 1u];
+				}
+				uint8_t bit = xflip ? (bg_x & 7u) : (7u - (bg_x & 7u));
+				uint8_t c = (uint8_t)(((t1 >> bit) & 1u) | (((t2 >> bit) & 1u) << 1));
+				pixels[disp_x] = (uint8_t)(pal_off | c);
+				bg_info[disp_x] = (uint8_t)(prio | c);
+			}
+		}
+
+		/* CGB Window */
+		if ((gb->hram_io[IO_LCDC] & LCDC_WINDOW_ENABLE) &&
+		    gb->hram_io[IO_LY] >= gb->display.WY &&
+		    gb->hram_io[IO_WX] <= 166u)
+		{
+			uint8_t wy_line = gb->display.window_clear;
+			uint16_t win_map = ((gb->hram_io[IO_LCDC] & LCDC_WINDOW_MAP) ? VRAM_BMAP_2 : VRAM_BMAP_1)
+			                 + ((uint16_t)(wy_line >> 3) << 5);
+			uint8_t tile_sel = (gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT) ? 1u : 0u;
+			int start_x = (int)gb->hram_io[IO_WX] - 7;
+			uint8_t cur_tile_col = 0xFFu;
+			uint8_t t1 = 0, t2 = 0, pal_off = 0, xflip = 0, prio = 0;
+
+			for (int disp_x = (start_x < 0 ? 0 : start_x); disp_x < LCD_WIDTH; disp_x++) {
+				uint8_t win_x = (uint8_t)(disp_x - start_x);
+				uint8_t tcol = win_x >> 3;
+				if (tcol != cur_tile_col) {
+					cur_tile_col = tcol;
+					uint16_t map_addr = (uint16_t)(win_map + tcol);
+					uint8_t idx  = gb->vram[map_addr];
+					uint8_t attr = gb->vram[0x2000u + map_addr];
+					pal_off = (uint8_t)((attr & 7u) << 2);
+					uint32_t vbank = (attr & 8u) ? 0x2000u : 0u;
+					xflip = (attr >> 5) & 1u;
+					uint8_t py = (attr & 0x40u) ? (7u - (wy_line & 7u)) : (wy_line & 7u);
+					prio = (attr & 0x80u);
+					uint16_t tile = tile_sel
+						? (uint16_t)(VRAM_TILES_1 + ((uint16_t)idx << 4))
+						: (uint16_t)(VRAM_TILES_2 + ((uint16_t)((idx + 0x80u) & 0xFFu) << 4));
+					tile += (uint16_t)(py << 1);
+					t1 = gb->vram[vbank + tile];
+					t2 = gb->vram[vbank + tile + 1u];
+				}
+				uint8_t bit = xflip ? (win_x & 7u) : (7u - (win_x & 7u));
+				uint8_t c = (uint8_t)(((t1 >> bit) & 1u) | (((t2 >> bit) & 1u) << 1));
+				pixels[disp_x] = (uint8_t)(pal_off | c);
+				bg_info[disp_x] = (uint8_t)(prio | c);
+			}
+			gb->display.window_clear++;
+		}
+
+		/* CGB Sprites (OAM order priority: draw back-to-front so lower OAM index wins!) */
+		if (gb->hram_io[IO_LCDC] & LCDC_OBJ_ENABLE)
+		{
+			uint8_t sprite_h = (gb->hram_io[IO_LCDC] & LCDC_OBJ_SIZE) ? 16u : 8u;
+			uint8_t ly = gb->hram_io[IO_LY];
+			uint8_t master_prio = gb->hram_io[IO_LCDC] & LCDC_BG_ENABLE;
+			uint8_t list[MAX_SPRITES_LINE];
+			uint8_t count = 0;
+
+			for (uint8_t i = 0; i < NUM_SPRITES && count < MAX_SPRITES_LINE; i++) {
+				uint8_t oy = gb->oam[i * 4u];
+				if (ly + 16u >= oy && ly + 16u < oy + sprite_h) {
+					list[count++] = i;
+				}
+			}
+
+			for (int si = (int)count - 1; si >= 0; si--) {
+				uint8_t i = list[si];
+				uint8_t oy = gb->oam[i * 4u];
+				uint8_t ox = gb->oam[i * 4u + 1u];
+				uint8_t ot = gb->oam[i * 4u + 2u];
+				uint8_t of = gb->oam[i * 4u + 3u];
+				if (ox == 0 || ox >= 168u) continue;
+				if (sprite_h == 16u) ot &= 0xFEu;
+
+				uint8_t py = (uint8_t)(ly + 16u - oy);
+				if (of & OBJ_FLIP_Y) py = (uint8_t)(sprite_h - 1u - py);
+				uint32_t vbank = (of & 8u) ? 0x2000u : 0u;
+				uint16_t tile = (uint16_t)(VRAM_TILES_1 + ((uint16_t)ot << 4) + ((uint16_t)py << 1));
+				uint8_t t1 = gb->vram[vbank + tile];
+				uint8_t t2 = gb->vram[vbank + tile + 1u];
+				uint8_t pal_off = (uint8_t)(32u + ((of & 7u) << 2));
+				uint8_t obj_behind = of & OBJ_PRIORITY;
+
+				for (uint8_t px = 0; px < 8u; px++) {
+					int dx = (int)ox - 8 + (int)px;
+					if (dx < 0 || dx >= LCD_WIDTH) continue;
+					uint8_t bit = (of & OBJ_FLIP_X) ? px : (7u - px);
+					uint8_t c = (uint8_t)(((t1 >> bit) & 1u) | (((t2 >> bit) & 1u) << 1));
+					if (c == 0) continue;
+					uint8_t bgi = bg_info[dx];
+					if (master_prio && (bgi & 3u) && (obj_behind || (bgi & 0x80u))) continue;
+					pixels[dx] = (uint8_t)(pal_off | c);
+				}
+			}
+		}
+
+		gb->display.lcd_draw_line(gb, pixels, gb->hram_io[IO_LY]);
 		return;
 	}
 #endif
@@ -2009,6 +2307,12 @@ void __gb_step_cpu(struct gb_s *gb)
 		break;
 
 	case 0x10: /* STOP */
+#if ENABLE_CGB
+		if (gb->cgb_mode && gb->cgb_speed_switch) {
+			gb->cgb_double_speed ^= 1u;
+			gb->cgb_speed_switch = 0u;
+		}
+#endif
 		//gb->gb_halt = true;
 		break;
 
@@ -3468,8 +3772,12 @@ void __gb_step_cpu(struct gb_s *gb)
 			continue;
 		}
 
-		/* LCD Timing */
+		/* LCD Timing (in CGB double-speed, PPU runs at 4.19 MHz = half CPU cycles) */
+#if ENABLE_CGB
+		gb->counter.lcd_count += gb->cgb_double_speed ? (inst_cycles >> 1) : inst_cycles;
+#else
 		gb->counter.lcd_count += inst_cycles;
+#endif
 
 		/* New Scanline. HBlank -> VBlank or OAM Scan */
 		if(gb->counter.lcd_count >= LCD_LINE_CYCLES)
@@ -3557,6 +3865,23 @@ void __gb_step_cpu(struct gb_s *gb)
 				gb->counter.lcd_count >= LCD_MODE3_LCD_DRAW_END)
 		{
 			gb->hram_io[IO_STAT] = (gb->hram_io[IO_STAT] & ~STAT_MODE) | IO_STAT_MODE_HBLANK;
+
+#if ENABLE_CGB
+			if (gb->cgb_mode && gb->hdma_active) {
+				uint32_t vbase = (uint32_t)gb->vram_bank << 13;
+				for (uint32_t hi = 0; hi < 16u; hi++) {
+					uint8_t b = __gb_read(gb, gb->hdma_src++);
+					gb->vram[vbase | (gb->hdma_dst & 0x1FFFu)] = b;
+					gb->hdma_dst++;
+				}
+				if (gb->hdma_len == 0u) {
+					gb->hdma_len = 0xFFu;
+					gb->hdma_active = 0u;
+				} else {
+					gb->hdma_len--;
+				}
+			}
+#endif
 
 			if(gb->hram_io[IO_STAT] & STAT_MODE_0_INTR)
 				gb->hram_io[IO_IF] |= LCDC_INTR;
@@ -3686,13 +4011,36 @@ void gb_reset(struct gb_s *gb)
 	gb->enable_cart_ram = 0;
 	gb->cart_mode_select = 0;
 
+#if ENABLE_CGB
+	{
+		uint8_t cgb_flag = gb->gb_rom_read(gb, 0x0143u);
+		gb->cgb_mode = (cgb_flag & 0x80u) ? 1u : 0u;
+		gb->vram_bank = 0u;
+		gb->wram_bank = 1u;
+		gb->cgb_double_speed = 0u;
+		gb->cgb_speed_switch = 0u;
+		gb->bgpi = 0u;
+		gb->obpi = 0u;
+		memset(gb->bg_pal_mem, 0xFF, sizeof(gb->bg_pal_mem));
+		memset(gb->ob_pal_mem, 0xFF, sizeof(gb->ob_pal_mem));
+		gb->hdma_src = 0u;
+		gb->hdma_dst = 0x8000u;
+		gb->hdma_len = 0xFFu;
+		gb->hdma_active = 0u;
+	}
+#endif
+
 	/* Use values as though the boot ROM was already executed. */
 	if(gb->gb_bootrom_read == NULL)
 	{
 		uint8_t hdr_chk;
 		hdr_chk = gb->gb_rom_read(gb, ROM_HEADER_CHECKSUM_LOC) != 0;
 
+#if ENABLE_CGB
+		gb->cpu_reg.a = gb->cgb_mode ? 0x11 : 0x01;
+#else
 		gb->cpu_reg.a = 0x01;
+#endif
 		gb->cpu_reg.f.f_bits.z = 1;
 		gb->cpu_reg.f.f_bits.n = 0;
 		gb->cpu_reg.f.f_bits.h = hdr_chk;

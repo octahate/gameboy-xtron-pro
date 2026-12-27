@@ -481,13 +481,13 @@ static void lcd_init() {
 
 /* Full 160x128 column-major big-endian RGB565 framebuffer (40 KB) for async DMA2! */
 static uint16_t g_lcd_fb[160 * 128] __attribute__((aligned(4)));
-/* Compact 5 KB 2-bit backbuffer (128 rows x 40 bytes = 4 pixels/byte) so CPU emulates
- * the next frame 100% in parallel with the 15.6 ms DMA2 transfer -> locked ~60 FPS! */
-static uint8_t  g_gb_back[128][40];
+/* 20 KB color-index backbuffer (0..3 in DMG mode, 0..63 in CGB mode) so CPU emulates
+ * the next frame 100% in parallel with DMA2 while supporting full 56-color GBC! */
+static uint8_t  g_gb_back[128][160];
 
-/* Shared 128 KB pool: 128 KB GB ROM bank cache during gameplay, 64 KB buffer during USB upload */
+/* Shared 64 KB pool: 64 KB GB/GBC ROM bank cache during gameplay, 64 KB buffer during USB upload / Save State */
 static union {
-    uint8_t bank_cache[128u * 1024u];
+    uint8_t bank_cache[64u * 1024u];
     uint8_t upload_buf[GB_STORE_CHUNK_MAX];
 } g_pool __attribute__((aligned(4)));
 
@@ -678,7 +678,7 @@ static void update_palette() {
 }
 
 static void gb_draw_line(const uint8_t *pixels, uint8_t line) {
-    /* Write into 5 KB 2-bit backbuffer while DMA2 streams previous frame in parallel! */
+    /* Write into 20 KB backbuffer while DMA2 streams previous frame in parallel! */
     int y = -1;
     if (g_view_mode == 0) {
         if ((line % 9u) == 4u) return;
@@ -693,33 +693,30 @@ static void gb_draw_line(const uint8_t *pixels, uint8_t line) {
         if (line < 16u) return;
         y = (int)line - 16;
     }
-
-    uint8_t *dst = g_gb_back[y];
-    for (int i = 0; i < 40; i++) {
-        const uint8_t *p = pixels + (i << 2);
-        dst[i] = (uint8_t)((p[0] & 3u) |
-                          ((p[1] & 3u) << 2) |
-                          ((p[2] & 3u) << 4) |
-                          ((p[3] & 3u) << 6));
-    }
+    memcpy(g_gb_back[y], pixels, 160u);
 }
 
-/* Expand 5 KB 2-bit backbuffer -> 40 KB column-major big-endian RGB565 g_lcd_fb (32-bit 2px/store!) */
+/* Expand 20 KB backbuffer -> 40 KB column-major big-endian RGB565 g_lcd_fb (DMG & full-color CGB!) */
 static void gb_expand_back_to_fb() {
     lcd_dma_wait();
-    const uint32_t *pp = g_pal_pair;
-    for (int gx = 0; gx < 40; gx++) {
-        uint32_t *c0 = (uint32_t *)&g_lcd_fb[(gx * 4 + 0) * 128];
-        uint32_t *c1 = (uint32_t *)&g_lcd_fb[(gx * 4 + 1) * 128];
-        uint32_t *c2 = (uint32_t *)&g_lcd_fb[(gx * 4 + 2) * 128];
-        uint32_t *c3 = (uint32_t *)&g_lcd_fb[(gx * 4 + 3) * 128];
-        for (int y = 0; y < 64; y++) {
-            uint8_t b0 = g_gb_back[y * 2][gx];
-            uint8_t b1 = g_gb_back[y * 2 + 1][gx];
-            c0[y] = pp[(b0 & 3u) | ((b1 & 3u) << 2)];
-            c1[y] = pp[((b0 >> 2) & 3u) | (((b1 >> 2) & 3u) << 2)];
-            c2[y] = pp[((b0 >> 4) & 3u) | (((b1 >> 4) & 3u) << 2)];
-            c3[y] = pp[((b0 >> 6) & 3u) | (((b1 >> 6) & 3u) << 2)];
+    if (gb_core_is_cgb()) {
+        uint16_t cgb_pal[64];
+        gb_core_get_cgb_palettes(cgb_pal, DISP_XOR16);
+        for (int x = 0; x < 160; x++) {
+            uint16_t *col = &g_lcd_fb[x * 128];
+            for (int y = 0; y < 128; y++) {
+                col[y] = cgb_pal[g_gb_back[y][x] & 63u];
+            }
+        }
+    } else {
+        const uint32_t *pp = g_pal_pair;
+        for (int x = 0; x < 160; x++) {
+            uint32_t *col = (uint32_t *)&g_lcd_fb[x * 128];
+            for (int y = 0; y < 64; y++) {
+                uint8_t a = g_gb_back[y * 2][x] & 3u;
+                uint8_t b = g_gb_back[y * 2 + 1][x] & 3u;
+                col[y] = pp[a | (b << 2)];
+            }
         }
     }
 }
@@ -730,30 +727,56 @@ static uint32_t gb_rom_read_from_store(uint32_t offset, uint8_t *dst, uint32_t l
     return gb_store_read(&g_gb_map, ext_flash_read_raw, g_cur_rom_offset + offset, dst, len);
 }
 
-/* Save/Load current game state to W25Q128 GBSAVE01 block (borrows bank_cache[16K..128K], zero extra RAM!) */
+/* Save/Load full DMG/CGB state (2 chunks via g_pool.upload_buf, zero extra RAM!) */
 static int do_save_state(uint32_t rom_id) {
     lcd_dma_wait();
-    uint8_t *scratch = g_pool.bank_cache + 16384u;
-    uint32_t max_sz  = sizeof(g_pool.bank_cache) - 16384u;
-    uint32_t sz = gb_core_save_state(scratch, max_sz);
-    int rc = -99;
-    if (sz > 0) {
-        rc = gb_store_save_state(&g_gb_map, ext_flash_read_raw, ext_flash_prog_page,
-                                 ext_flash_erase_64k, rom_id, scratch, sz);
+    uint32_t total = gb_core_state_size();
+    uint32_t c0_len = (total > GB_STORE_CHUNK_MAX) ? GB_STORE_CHUNK_MAX : total;
+    uint32_t c1_len = (total > GB_STORE_CHUNK_MAX) ? (total - GB_STORE_CHUNK_MAX) : 0u;
+
+    uint32_t got0 = gb_core_save_state_slice(0u, g_pool.upload_buf, c0_len);
+    int rc = (got0 == c0_len)
+        ? gb_store_save_state(&g_gb_map, ext_flash_read_raw, ext_flash_prog_page,
+                              ext_flash_erase_64k, rom_id, g_pool.upload_buf, c0_len)
+        : -99;
+    if (rc == 0 && c1_len > 0u) {
+        uint32_t got1 = gb_core_save_state_slice(c0_len, g_pool.upload_buf, c1_len);
+        rc = (got1 == c1_len)
+            ? gb_store_save_state(&g_gb_map, ext_flash_read_raw, ext_flash_prog_page,
+                                  ext_flash_erase_64k, rom_id ^ 0xA55A5AA5u, g_pool.upload_buf, c1_len)
+            : -98;
     }
+    /* Restore pinned Bank 0 & invalidate cache slots after borrowing g_pool */
+    gb_rom_read_from_store(0u, g_pool.bank_cache, 16384u);
     gb_core_invalidate_cache();
     return rc;
 }
 
 static int do_load_state(uint32_t rom_id) {
     lcd_dma_wait();
-    uint8_t *scratch = g_pool.bank_cache + 16384u;
-    uint32_t max_sz  = sizeof(g_pool.bank_cache) - 16384u;
-    uint32_t sz = 0;
-    int rc = gb_store_load_state(&g_gb_map, ext_flash_read_raw, rom_id, scratch, max_sz, &sz);
-    if (rc == 0) {
-        rc = gb_core_load_state(scratch, sz);
+    uint32_t total = gb_core_state_size();
+    uint32_t c0_len = (total > GB_STORE_CHUNK_MAX) ? GB_STORE_CHUNK_MAX : total;
+    uint32_t c1_len = (total > GB_STORE_CHUNK_MAX) ? (total - GB_STORE_CHUNK_MAX) : 0u;
+
+    uint32_t sz0 = 0;
+    int rc = gb_store_load_state(&g_gb_map, ext_flash_read_raw, rom_id,
+                                 g_pool.upload_buf, GB_STORE_CHUNK_MAX, &sz0);
+    if (rc == 0 && sz0 == c0_len) {
+        rc = gb_core_load_state_slice(0u, g_pool.upload_buf, sz0);
+    } else if (rc == 0) {
+        rc = -97;
     }
+    if (rc == 0 && c1_len > 0u) {
+        uint32_t sz1 = 0;
+        rc = gb_store_load_state(&g_gb_map, ext_flash_read_raw, rom_id ^ 0xA55A5AA5u,
+                                 g_pool.upload_buf, GB_STORE_CHUNK_MAX, &sz1);
+        if (rc == 0 && sz1 == c1_len) {
+            rc = gb_core_load_state_slice(c0_len, g_pool.upload_buf, sz1);
+        } else if (rc == 0) {
+            rc = -96;
+        }
+    }
+    gb_rom_read_from_store(0u, g_pool.bank_cache, 16384u);
     gb_core_invalidate_cache();
     return rc;
 }
@@ -1125,7 +1148,7 @@ static uint32_t run_rom_launcher(uint32_t initial_sel) {
         if (dirty) {
             dirty = 0;
             fb_clear(0x0000u);
-            fb_draw_str(10, 4, "GAME BOY", 0x9D81u);
+            fb_draw_str(10, 4, "GB / GBC", 0x9D81u);
             if (g_usb_plugged)     fb_draw_str(86, 4, "USB", 0x351Fu);
             else if (g_low_batt)   fb_draw_str(86, 4, "LOW", 0xF800u);
             else                   fb_draw_str(86, 4, "BAT", 0x07E0u);
