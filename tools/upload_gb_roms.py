@@ -82,9 +82,11 @@ def write_all(fd: int, data: bytes) -> None:
         _, w, _ = select.select([], [fd], [], 2.0)
         if not w:
             raise TimeoutError("Timed out writing to USB CDC")
-        n = os.write(fd, view[sent : sent + 512])
+        # Write <= 63 bytes + drain so macOS AppleUSBCDC never emits a 0-byte ZLP
+        n = os.write(fd, view[sent : sent + 63])
         if n > 0:
             sent += n
+            termios.tcdrain(fd)
 
 
 def query_info(fd: int) -> dict:
@@ -214,26 +216,31 @@ def main() -> None:
                 existing_items = []
 
         existing_by_name = {n: (d, zlib.crc32(d) & 0xFFFFFFFF) for n, d in existing_items}
+        existing_hashes = {zlib.crc32(d) & 0xFFFFFFFF for _, d in existing_items}
 
         if args.replace:
             final_items = new_items
         else:
-            # Merge: preserve existing games, update only if hash differs, append new ones!
+            # Merge: preserve existing games, skip content-hash duplicates (even if renamed!),
+            # update if same name has new content, append new ROMs!
             merged = list(existing_items)
             idx_by_name = {n: idx for idx, (n, _) in enumerate(merged)}
+            seen_hashes = set(existing_hashes)
             for name, data in new_items:
                 new_crc = zlib.crc32(data) & 0xFFFFFFFF
+                if new_crc in seen_hashes:
+                    print(f"  [SKIP DUPLICATE] {name} (content hash {new_crc:08X} already on Xtron Pro)")
+                    continue
                 if name in idx_by_name:
                     old_crc = existing_by_name[name][1]
-                    if old_crc == new_crc:
-                        print(f"  [UNCHANGED] {name} (hash {new_crc:08X} matches)")
-                    else:
-                        print(f"  [UPDATE]    {name} (hash {old_crc:08X} -> {new_crc:08X})")
-                        merged[idx_by_name[name]] = (name, data)
+                    print(f"  [UPDATE]    {name} (hash {old_crc:08X} -> {new_crc:08X})")
+                    merged[idx_by_name[name]] = (name, data)
+                    seen_hashes.add(new_crc)
                 else:
                     print(f"  [ADD]       {name} ({len(data) // 1024} KB, hash {new_crc:08X})")
                     idx_by_name[name] = len(merged)
                     merged.append((name, data))
+                    seen_hashes.add(new_crc)
             final_items = merged
 
         # Check if final pack is byte-for-byte identical to what's already stored!

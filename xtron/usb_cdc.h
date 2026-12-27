@@ -101,7 +101,12 @@ public:
         if (!out) return DEVICE_OK;
         uint8_t pkt[USB_MAX_PKT_SIZE];
         int len = out->read(pkt, sizeof(pkt));
-        if (len > 0) rx_total += (uint32_t)len;
+        if (len <= 0) {
+            /* Re-arm OUT endpoint on 0-byte ZLP (fixes macOS AppleUSBCDC bulk OUT stall!) */
+            out->startRead();
+            return DEVICE_OK;
+        }
+        rx_total += (uint32_t)len;
         for (int i = 0; i < len; i++) {
             uint32_t next = (rx_head + 1u) & RX_MASK;
             if (next != rx_tail) {
