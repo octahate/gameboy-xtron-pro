@@ -49,8 +49,10 @@ Native **Game Boy (DMG) & Game Boy Color (CGB)** emulator for the **Ovobot Xtron
 
 ## Included Open-Source Homebrew ROMs (`roms/`)
 
-- `2048.gb` (32 KB) — Classic 2048 puzzle game (`Sanqui/2048-gb`)
-- `Tobu_Tobu_Girl.gb` (256 KB) — Arcade platformer (`SimonLarsen/tobutobugirl`)
+- `2048.gb` (32 KB, DMG) — Classic 2048 puzzle game (`Sanqui/2048-gb`)
+- `Tobu_Tobu_Girl.gb` (256 KB, DMG) — Arcade platformer (`SimonLarsen/tobutobugirl`)
+- `Big2Small.gbc` (64 KB, GBC) — Full-color puzzle game (`mdsteele/big2small`)
+- `uCity.gbc` (128 KB, GBC-only) — Open-source SimCity-style city builder (`AntonioND/ucity`)
 
 ## Building from Source
 
