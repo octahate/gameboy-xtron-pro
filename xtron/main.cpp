@@ -915,9 +915,20 @@ static void run_usb_upload() {
         } else if (cmd == 'C') {
             draw_upload_status(id, &g_gb_map, "CLEARING OLD GB...", 0xFFE0u, 0, 0);
             int rc = gb_store_clear_gb_blocks(&g_gb_map, ext_flash_read_raw, ext_flash_prog_page, ext_flash_erase_64k);
+            draw_upload_status(id, &g_gb_map, (rc == 0) ? "READY FOR UPLOAD" : "CLEAR ERR", (rc == 0) ? 0x07E0u : 0xF800u, 0, 0);
             uint8_t resp[2] = { (rc == 0) ? (uint8_t)'O' : (uint8_t)'E', (rc == 0) ? (uint8_t)'K' : (uint8_t)'R' };
             usb_cdc_write(resp, 2u, 1000u);
-            draw_upload_status(id, &g_gb_map, (rc == 0) ? "READY FOR UPLOAD" : "CLEAR ERR", (rc == 0) ? 0x07E0u : 0xF800u, 0, 0);
+        } else if (cmd == 'R') {
+            /* Read back stored GBROMS01 bytes so uploader can preserve unchanged ROMs by hash */
+            uint8_t req[6];
+            if (usb_cdc_read(req, 6u, 3000u) != 6u) continue;
+            uint32_t off = 0; uint16_t rlen = 0;
+            memcpy(&off, req, 4);
+            memcpy(&rlen, req + 4, 2);
+            if (rlen > 2048u) rlen = 2048u;
+            uint32_t got = gb_store_read(&g_gb_map, ext_flash_read_raw, off, upload_buf, rlen);
+            if (got < rlen) memset(upload_buf + got, 0xFF, rlen - got);
+            usb_cdc_write(upload_buf, rlen, 2000u);
         } else if (cmd == 'W') {
             uint8_t hdr[14];
             if (usb_cdc_read(hdr, 14u, 3000u) != 14u) continue;
